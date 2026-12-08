@@ -256,7 +256,7 @@ async function setProductArchived(id, archived) {
 }
 
 /* ----------------------------- Order data ----------------------------- */
-const ORDER_COLUMNS = "id,order_number,source,customer,order_date,due_date,expected_delivery,status,product_id,product_name,quantity,color,leather_type,engraving_on,engraving_text,notes,created_at,cancelled_at,channel,held_at,hold_reason,production_started_at";
+const ORDER_COLUMNS = "id,order_number,source,customer,order_date,due_date,expected_delivery,status,product_id,product_name,quantity,color,leather_type,engraving_on,engraving_text,notes,created_at,cancelled_at,channel,held_at,hold_reason,production_started_at,dispatched_at,delivered_at";
 const ACTIVE_STATUSES = "pending,production,completed,dispatched";
 const DELIVERED_PAGE = 30;
 
@@ -283,6 +283,8 @@ function mapOrder(row) {
     heldAt: row.held_at || null,
     holdReason: row.hold_reason || "",
     startedAt: row.production_started_at || null,
+    dispatchedAt: row.dispatched_at || null,
+    deliveredAt: row.delivered_at || null,
   };
 }
 
@@ -305,6 +307,18 @@ function orderToRow(f) {
   return row;
 }
 
+// Orders left in "Dispatched" for 5 days are moved to "Delivered" by the database. Asked at most every 10 minutes.
+let lastAutoDeliver = 0;
+async function autoDeliverOldOrders() {
+  if (Date.now() - lastAutoDeliver < 10 * 60 * 1000) return;
+  lastAutoDeliver = Date.now();
+  try {
+    await authedFetch(`${SUPABASE_URL}/rest/v1/rpc/auto_deliver_old_orders`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  } catch (e) {
+    lastAutoDeliver = 0; // try again next time; nothing here is urgent
+  }
+}
+
 async function loadActiveOrders() {
   const res = await authedFetch(`${SUPABASE_URL}/rest/v1/orders?select=${ORDER_COLUMNS}&status=in.(${ACTIVE_STATUSES})&order=created_at.asc&limit=500`);
   if (!res.ok) throw new Error(await readError(res, "Couldn't load orders."));
@@ -312,11 +326,14 @@ async function loadActiveOrders() {
 }
 
 // Delivered orders pile up over time, so they're fetched a page at a time
-async function loadDeliveredOrders({ offset = 0, query = "" } = {}) {
+const DELIVERED_DAYS = 7;
+async function loadDeliveredOrders({ offset = 0, query = "", all = false } = {}) {
   const clean = query.trim().replace(/[,()*%\\"]/g, " ").trim();
   const term = encodeURIComponent(clean);
   const search = clean ? `&or=(order_number.ilike.*${term}*,customer.ilike.*${term}*)` : "";
-  const res = await authedFetch(`${SUPABASE_URL}/rest/v1/orders?select=${ORDER_COLUMNS}&status=eq.delivered${search}&order=created_at.desc&limit=${DELIVERED_PAGE + 1}&offset=${offset}`);
+  // Normally only the last 7 days. Searching, or "Show older", looks through everything (the orders are kept).
+  const recent = all || clean ? "" : `&delivered_at=gte.${new Date(Date.now() - DELIVERED_DAYS * 86400000).toISOString()}`;
+  const res = await authedFetch(`${SUPABASE_URL}/rest/v1/orders?select=${ORDER_COLUMNS}&status=eq.delivered${search}${recent}&order=delivered_at.desc.nullslast,created_at.desc&limit=${DELIVERED_PAGE + 1}&offset=${offset}`);
   if (!res.ok) throw new Error(await readError(res, "Couldn't load delivered orders."));
   const rows = await res.json();
   return { orders: rows.slice(0, DELIVERED_PAGE).map(mapOrder), hasMore: rows.length > DELIVERED_PAGE };
@@ -1073,6 +1090,7 @@ function DeliveredPage({ productNameFor, total, refreshKey, onOpen }) {
   const meta = STATUS_META.delivered;
   const [q, setQ] = useState("");
   const [debounced, setDebounced] = useState("");
+  const [showOlder, setShowOlder] = useState(false);
   const [items, setItems] = useState([]);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -1090,7 +1108,7 @@ function DeliveredPage({ productNameFor, total, refreshKey, onOpen }) {
     setLoading(true);
     setError("");
     try {
-      const r = await loadDeliveredOrders({ query: debounced });
+      const r = await loadDeliveredOrders({ query: debounced, all: showOlder });
       if (id !== reqId.current) return;
       setItems(r.orders);
       setHasMore(r.hasMore);
@@ -1099,7 +1117,7 @@ function DeliveredPage({ productNameFor, total, refreshKey, onOpen }) {
     } finally {
       if (id === reqId.current) setLoading(false);
     }
-  }, [debounced]);
+  }, [debounced, showOlder]);
 
   useEffect(() => { loadFirst(); }, [loadFirst, refreshKey]);
 
@@ -1107,7 +1125,7 @@ function DeliveredPage({ productNameFor, total, refreshKey, onOpen }) {
     const id = reqId.current;
     setLoadingMore(true);
     try {
-      const r = await loadDeliveredOrders({ query: debounced, offset: items.length });
+      const r = await loadDeliveredOrders({ query: debounced, offset: items.length, all: showOlder });
       if (id !== reqId.current) return;
       setItems((prev) => [...prev, ...r.orders]);
       setHasMore(r.hasMore);
@@ -1125,6 +1143,9 @@ function DeliveredPage({ productNameFor, total, refreshKey, onOpen }) {
         <h1 className="text-xl font-bold" style={{ color: TOKENS.ink }}>{meta.label}</h1>
         {typeof total === "number" && <span className="rounded-full px-2 py-0.5 text-xs font-bold" style={{ backgroundColor: TOKENS.hide, color: "#8A7B65" }}>{total}</span>}
       </div>
+      <p className="mt-1 text-xs" style={{ color: "#A8977F" }}>
+        {showOlder ? "Showing every delivered order." : "Delivered in the last 7 days. Older orders are kept: search for one, or tap Show older."}
+      </p>
       <div className="mt-4"><ListSearch value={q} onChange={setQ} /></div>
       {error && (
         <div className="mt-4 rounded-xl p-3 text-sm" style={{ backgroundColor: "#FBEAE5", color: "#B23A22" }}>
@@ -1133,12 +1154,17 @@ function DeliveredPage({ productNameFor, total, refreshKey, onOpen }) {
       )}
       <div className="mt-4 space-y-2.5">
         {loading && <p className="text-sm py-10 text-center" style={{ color: "#A8977F" }}>Loading orders…</p>}
-        {!loading && !error && items.length === 0 && <p className="text-sm py-10 text-center" style={{ color: "#A8977F" }}>{debounced ? "No orders match." : "Nothing delivered yet."}</p>}
+        {!loading && !error && items.length === 0 && <p className="text-sm py-10 text-center" style={{ color: "#A8977F" }}>{debounced ? "No orders match." : showOlder ? "Nothing delivered yet." : "Nothing delivered in the last 7 days."}</p>}
         {!loading && items.map((o) => <OrderRow key={o.id} order={o} productName={productNameFor(o)} isOwner={false} onOpen={onOpen} />)}
       </div>
       {!loading && hasMore && (
         <button onClick={loadMore} disabled={loadingMore} className="mt-4 w-full rounded-xl border py-2.5 text-sm font-semibold disabled:opacity-60" style={{ borderColor: TOKENS.line, color: TOKENS.ink }}>
           {loadingMore ? "Loading…" : "Show more"}
+        </button>
+      )}
+      {!debounced && (
+        <button onClick={() => setShowOlder((v) => !v)} className="mt-3 w-full text-xs font-semibold underline" style={{ color: "#8A7B65" }}>
+          {showOlder ? "Show only the last 7 days" : "Show older delivered orders"}
         </button>
       )}
     </div>
@@ -2680,6 +2706,7 @@ export default function App() {
   const refreshOrders = useCallback(async (quiet = false) => {
     if (!quiet) { setOrdersLoading(true); setOrdersError(""); }
     try {
+      await autoDeliverOldOrders();
       const [list, st] = await Promise.all([loadActiveOrders(), loadStats()]);
       setOrders(list);
       setStats(st);
